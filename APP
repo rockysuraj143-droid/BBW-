@@ -1,0 +1,252 @@
+// ===== BIGGBOSSWORLD MONOLITHIC APP =====
+const express = require('express');
+const bodyParser = require('body-parser');
+const session = require('express-session');
+const multer = require('multer');
+const bcrypt = require('bcryptjs');
+const path = require('path');
+const { Sequelize, DataTypes } = require('sequelize');
+const fs = require('fs');
+const app = express();
+
+// ====== SETUP ======
+app.set('view engine', 'ejs');
+app.set('views', path.join(__dirname, 'views'));
+app.use(express.static('uploads'));
+app.use(bodyParser.urlencoded({ extended: true }));
+app.use(session({ secret: 'biggbossworld', resave: false, saveUninitialized: true }));
+
+// ====== DATABASE ======
+const sequelize = new Sequelize({
+    dialect: 'sqlite',
+    storage: './database.sqlite'
+});
+
+// ====== MODELS ======
+const User = sequelize.define('User', {
+    email: { type: DataTypes.STRING, unique: true },
+    password: DataTypes.STRING
+});
+
+const Season = sequelize.define('Season', {
+    name: DataTypes.STRING,
+    theme: DataTypes.STRING
+});
+
+const Contestant = sequelize.define('Contestant', {
+    name: DataTypes.STRING,
+    status: DataTypes.STRING,
+    profile_image: DataTypes.STRING
+});
+Contestant.belongsTo(Season);
+
+const Media = sequelize.define('Media', {
+    title: DataTypes.STRING,
+    file: DataTypes.STRING,
+    media_type: DataTypes.STRING
+});
+Media.belongsTo(Season);
+
+const Vote = sequelize.define('Vote', {});
+Vote.belongsTo(Season);
+Vote.belongsTo(Contestant);
+
+const Team = sequelize.define('Team', {
+    name: DataTypes.STRING,
+    role: DataTypes.STRING
+});
+
+// ====== MULTER ======
+if(!fs.existsSync('uploads')) fs.mkdirSync('uploads');
+const storage = multer.diskStorage({
+    destination: (req, file, cb) => cb(null, 'uploads/'),
+    filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
+});
+const upload = multer({ storage });
+
+// ====== MIDDLEWARE ======
+function auth(req,res,next){ if(req.session.user) return next(); res.redirect('/login'); }
+
+// ====== ROUTES ======
+
+// -- Login --
+app.get('/login',(req,res)=>res.render('login'));
+app.post('/login', async (req,res)=>{
+    const { email, password } = req.body;
+    const user = await User.findOne({ where:{ email } });
+    if(!user) return res.send('User not found');
+    const match = await bcrypt.compare(password,user.password);
+    if(!match) return res.send('Invalid password');
+    req.session.user = { id:user.id,email:user.email };
+    res.redirect('/');
+});
+
+// -- Logout --
+app.get('/logout',(req,res)=>{ req.session.destroy(); res.redirect('/login'); });
+
+// -- Home / Seasons --
+app.get('/', auth, async (req,res)=>{
+    const seasons = await Season.findAll();
+    res.render('home',{ seasons });
+});
+
+// -- Add Season --
+app.post('/season', auth, async (req,res)=>{
+    const { name, theme } = req.body;
+    await Season.create({ name, theme });
+    res.redirect('/');
+});
+
+// -- Season Dashboard --
+app.get('/season/:id', auth, async (req,res)=>{
+    const season = await Season.findByPk(req.params.id);
+    const contestants = await Contestant.findAll({ where:{ SeasonId:season.id } });
+    const media = await Media.findAll({ where:{ SeasonId:season.id } });
+    res.render('season',{ season, contestants, media });
+});
+
+// -- Add Contestant --
+app.post('/contestant/:seasonId', auth, upload.single('profile_image'), async (req,res)=>{
+    const { name, status } = req.body;
+    const profile_image = req.file ? req.file.filename : null;
+    await Contestant.create({ name,status,profile_image,SeasonId:req.params.seasonId });
+    res.redirect(`/season/${req.params.seasonId}`);
+});
+
+// -- Vote --
+app.post('/vote/:seasonId/:contestantId', auth, async (req,res)=>{
+    const now = new Date();
+    const day = now.getDay(); // 0=Sun,1=Mon
+    const hour = now.getHours();
+    if(!((day>=1 && day<=5)&&((day>1||hour>=23)&&(day<5||hour<23)))) return res.send('Voting closed');
+    await Vote.create({ SeasonId:req.params.seasonId, ContestantId:req.params.contestantId });
+    res.redirect(`/season/${req.params.seasonId}`);
+});
+
+// -- Upload Media --
+app.post('/media/:seasonId', auth, upload.single('file'), async (req,res)=>{
+    const { title, media_type } = req.body;
+    const file = req.file.filename;
+    await Media.create({ title, media_type, file, SeasonId:req.params.seasonId });
+    res.redirect(`/season/${req.params.seasonId}`);
+});
+
+// -- Team Management --
+app.get('/team', auth, async (req,res)=>{
+    const team = await Team.findAll();
+    res.render('team',{ team });
+});
+app.post('/team', auth, async (req,res)=>{
+    const { name, role } = req.body;
+    await Team.create({ name, role });
+    res.redirect('/team');
+});
+app.post('/team/delete/:id', auth, async (req,res)=>{
+    await Team.destroy({ where:{ id:req.params.id } });
+    res.redirect('/team');
+});
+
+// ====== SYNC DB & DEFAULT ADMIN ======
+sequelize.sync().then(async ()=>{
+    const admin = await User.findOne({ where:{ email:'admin@bbworld.com' } });
+    if(!admin){
+        const hash = await bcrypt.hash('admin123',10);
+        await User.create({ email:'admin@bbworld.com', password:hash });
+        console.log('Admin created: admin@bbworld.com / admin123');
+    }
+    console.log('Database ready');
+});
+
+// ====== VIEWS (EJS) ======
+if(!fs.existsSync('views')) fs.mkdirSync('views');
+
+// login.ejs
+fs.writeFileSync('views/login.ejs',`
+<form method="POST" action="/login">
+<h2>Admin Login</h2>
+<input type="email" name="email" placeholder="Email" required>
+<input type="password" name="password" placeholder="Password" required>
+<button type="submit">Login</button>
+</form>`);
+
+// home.ejs
+fs.writeFileSync('views/home.ejs',`
+<h1>Seasons</h1>
+<form method="POST" action="/season">
+<input name="name" placeholder="Season Name">
+<input name="theme" placeholder="Theme">
+<button type="submit">Add Season</button>
+</form>
+<ul>
+<% seasons.forEach(s=>{ %>
+<li><a href="/season/<%=s.id%>"><%= s.name %> (<%= s.theme %>)</a></li>
+<% }) %>
+</ul>
+<a href="/team">Team Management</a> | <a href="/logout">Logout</a>
+`);
+
+// season.ejs
+fs.writeFileSync('views/season.ejs',`
+<h2><%=season.name%> - <%=season.theme%></h2>
+<h3>Contestants</h3>
+<form method="POST" action="/contestant/<%=season.id%>" enctype="multipart/form-data">
+<input name="name" placeholder="Name">
+<input name="status" placeholder="Status">
+<input type="file" name="profile_image">
+<button type="submit">Add Contestant</button>
+</form>
+<ul>
+<% contestants.forEach(c=>{ %>
+<li><%=c.name%> - <%=c.status%> 
+<form style="display:inline" method="POST" action="/vote/<%=season.id%>/<%=c.id%>">
+<button type="submit">Vote</button>
+</form>
+</li>
+<% }) %>
+</ul>
+<h3>Media</h3>
+<form method="POST" action="/media/<%=season.id%>" enctype="multipart/form-data">
+<input name="title" placeholder="Title">
+<select name="media_type">
+<option value="IMAGE">IMAGE</option>
+<option value="VIDEO">VIDEO</option>
+</select>
+<input type="file" name="file">
+<button type="submit">Upload</button>
+</form>
+<ul>
+<% media.forEach(m=>{ %>
+<li><%=m.title%> (<%=m.media_type%>) <a href="/<%=m.file%>" target="_blank">View</a></li>
+<% }) %>
+</ul>
+<a href="/">Back</a>
+`);
+
+// team.ejs
+fs.writeFileSync('views/team.ejs',`
+<h2>Team</h2>
+<form method="POST" action="/team">
+<input name="name" placeholder="Name">
+<select name="role">
+<option value="BOSS">BOSS</option>
+<option value="HOST">HOST</option>
+<option value="DIRECTOR">DIRECTOR</option>
+<option value="BUZZ">BUZZ</option>
+<option value="CAFE">CAFE</option>
+</select>
+<button type="submit">Add</button>
+</form>
+<ul>
+<% team.forEach(t=>{ %>
+<li><%=t.name%> - <%=t.role%>
+<form method="POST" action="/team/delete/<%=t.id%>" style="display:inline">
+<button type="submit">Delete</button>
+</form>
+</li>
+<% }) %>
+</ul>
+<a href="/">Back</a>
+`);
+
+// ====== START SERVER ======
+app.listen(5000,()=>console.log('BiggBossWorld running on http://localhost:5000'));
